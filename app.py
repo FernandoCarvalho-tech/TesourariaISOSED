@@ -539,14 +539,66 @@ def excluir_transferencia(transf_id):
     return redirect(url_for("extrato"))
 
 
+def _ids_contas_validos(valores, contas):
+    """Converte os valores de ?conta_id= (um ou vários) em lista de ids de contas ativas.
+
+    Ignora o que não for inteiro ou não for uma conta ativa; lista vazia = todas as contas.
+    """
+    ativos = {c["id"] for c in contas}
+    ids = []
+    for valor in valores:
+        try:
+            conta_id = int(valor)
+        except (TypeError, ValueError):
+            continue
+        if conta_id in ativos and conta_id not in ids:
+            ids.append(conta_id)
+    return ids
+
+
+def _data_iso_ou_vazio(valor):
+    """Normaliza uma data AAAA-MM-DD vinda da URL; data inválida vira '' (sem filtro)."""
+    try:
+        return date.fromisoformat(valor).isoformat() if valor else ""
+    except ValueError:
+        return ""
+
+
+def _saldo_antes_de(conn, conta_ids, data_limite):
+    """Saldo das contas indicadas imediatamente antes de data_limite (exclusive).
+
+    conta_ids vazio = todas as contas. Sem data_limite não há "antes": retorna 0.
+    Transferências entre contas da própria seleção se anulam (entra numa, sai da outra);
+    só pesam as que cruzam a fronteira da seleção. Tabelas/colunas abaixo são constantes
+    do código (nunca vêm da URL); todos os valores vão parametrizados.
+    """
+    if not data_limite:
+        return 0.0
+
+    def soma(tabela, coluna_conta):
+        sql = f"SELECT COALESCE(SUM(valor),0) AS total FROM {tabela} WHERE data < ?"
+        params = [data_limite]
+        if conta_ids:
+            sql += f" AND {coluna_conta} = ANY(?)"
+            params.append(conta_ids)
+        return conn.execute(sql, params).fetchone()["total"]
+
+    entradas = soma("entradas", "conta_id")
+    saidas = soma("saidas", "conta_id")
+    transf_entrada = soma("transferencias", "conta_destino_id")
+    transf_saida = soma("transferencias", "conta_origem_id")
+    return float(entradas - saidas + transf_entrada - transf_saida)
+
+
 @app.route("/extrato")
 def extrato():
     conn = get_conn()
     contas = _contas_ativas(conn)
 
-    conta_id = request.args.get("conta_id") or ""
-    data_ini = request.args.get("data_ini") or ""
-    data_fim = request.args.get("data_fim") or ""
+    # ?conta_id= pode repetir (várias contas); links antigos com uma só continuam valendo.
+    conta_ids = _ids_contas_validos(request.args.getlist("conta_id"), contas)
+    data_ini = _data_iso_ou_vazio(request.args.get("data_ini", ""))
+    data_fim = _data_iso_ou_vazio(request.args.get("data_fim", ""))
 
     filtros_entrada = []
     params_entrada = []
@@ -555,13 +607,13 @@ def extrato():
     filtros_transf = []
     params_transf = []
 
-    if conta_id:
-        filtros_entrada.append("e.conta_id = ?")
-        params_entrada.append(conta_id)
-        filtros_saida.append("s.conta_id = ?")
-        params_saida.append(conta_id)
-        filtros_transf.append("(t.conta_origem_id = ? OR t.conta_destino_id = ?)")
-        params_transf.extend([conta_id, conta_id])
+    if conta_ids:
+        filtros_entrada.append("e.conta_id = ANY(?)")
+        params_entrada.append(conta_ids)
+        filtros_saida.append("s.conta_id = ANY(?)")
+        params_saida.append(conta_ids)
+        filtros_transf.append("(t.conta_origem_id = ANY(?) OR t.conta_destino_id = ANY(?))")
+        params_transf.extend([conta_ids, conta_ids])
     if data_ini:
         filtros_entrada.append("e.data >= ?")
         params_entrada.append(data_ini)
@@ -617,7 +669,25 @@ def extrato():
 
     totais_entradas = _totais_por_tipo(entradas)
     total_saidas = sum(float(s["valor"]) for s in saidas)
+
+    saldo_anterior = _saldo_antes_de(conn, conta_ids, data_ini)
     conn.close()
+
+    # Transferências líquidas do período para a seleção: só as que cruzam a fronteira
+    # (com todas as contas selecionadas, tudo é interno e o líquido é zero).
+    transf_liquidas = 0.0
+    if conta_ids:
+        selecionadas = set(conta_ids)
+        for t in transferencias:
+            if t["conta_destino_id"] in selecionadas:
+                transf_liquidas += float(t["valor"])
+            if t["conta_origem_id"] in selecionadas:
+                transf_liquidas -= float(t["valor"])
+    saldo_final = round(
+        saldo_anterior + totais_entradas["total_bruto"] - total_saidas + transf_liquidas, 2
+    )
+
+    nomes_contas = [c["nome"] for c in contas if c["id"] in conta_ids]
     return render_template(
         "extrato.html",
         contas=contas,
@@ -626,7 +696,11 @@ def extrato():
         transferencias=transferencias,
         totais_entradas=totais_entradas,
         total_saidas=total_saidas,
-        conta_id=conta_id,
+        conta_ids=conta_ids,
+        nomes_contas=nomes_contas,
+        saldo_anterior=round(saldo_anterior, 2),
+        transf_liquidas=round(transf_liquidas, 2),
+        saldo_final=saldo_final,
         data_ini=data_ini,
         data_fim=data_fim,
     )

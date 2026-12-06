@@ -1,17 +1,33 @@
 {% extends "base.html" %}
 {% block title %}Extrato{% endblock %}
 {% block content %}
+<style>
+  .contas-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  label.chip {
+    display: inline-flex; align-items: center; gap: 8px; margin: 0;
+    padding: 9px 14px; border: 1.5px solid var(--border); border-radius: 999px;
+    background: #fafafa; color: var(--text); font-size: 14px; font-weight: 600;
+    text-transform: none; letter-spacing: 0; cursor: pointer;
+  }
+  label.chip input { width: auto; margin: 0; padding: 0; accent-color: var(--primary); }
+  label.chip:has(input:checked) { border-color: var(--primary); background: #eaf1fb; color: var(--primary); }
+  .contas-dica { margin-top: 6px; font-size: 12px; color: var(--text-muted); }
+  .saldo-nota { margin-top: 10px; font-size: 12.5px; color: var(--text-muted); }
+</style>
 <div class="card">
   <h2>Extrato</h2>
   <form method="GET" class="row">
-    <div>
-      <label>Conta</label>
-      <select name="conta_id">
-        <option value="">Todas</option>
+    <div style="flex: 2 1 280px;">
+      <label>Contas</label>
+      <div class="contas-chips">
         {% for c in contas %}
-        <option value="{{ c.id }}" {{ 'selected' if conta_id|string == c.id|string else '' }}>{{ c.nome }}</option>
+        <label class="chip">
+          <input type="checkbox" name="conta_id" value="{{ c.id }}" {{ 'checked' if c.id in conta_ids else '' }}>
+          <span>{{ c.nome }}</span>
+        </label>
         {% endfor %}
-      </select>
+      </div>
+      <div class="contas-dica">Marque uma ou mais contas. Nenhuma marcada = todas as contas.</div>
     </div>
     <div>
       <label>De</label>
@@ -29,7 +45,15 @@
 
 <div class="card">
   <h3>Totalizador (período filtrado)</h3>
+  <div class="contas-dica" style="margin:-6px 0 12px;">
+    Contas: {{ nomes_contas|join(', ') if nomes_contas else 'todas' }}
+  </div>
   <div class="saldo-grid">
+    <div class="saldo-card" style="border-left:4px solid #64748b;">
+      <div class="nome">Saldo anterior</div>
+      <div class="valor" style="color:{{ '#c0392b' if saldo_anterior < 0 else '#475569' }};">R$ {{ "%.2f"|format(saldo_anterior)|replace(".", ",") }}</div>
+      <div class="contas-dica">{{ 'antes de ' ~ data_ini[8:10] ~ '/' ~ data_ini[5:7] ~ '/' ~ data_ini[0:4] if data_ini else 'sem data inicial' }}</div>
+    </div>
     <div class="saldo-card" style="border-left:4px solid #1a4d8f;">
       <div class="nome">Dízimos</div>
       <div class="valor" style="color:#1a4d8f;">R$ {{ "%.2f"|format(totais_entradas.dizimo)|replace(".", ",") }}</div>
@@ -50,7 +74,18 @@
       <div class="nome">Total Saídas</div>
       <div class="valor" style="color:#c0392b;">R$ {{ "%.2f"|format(total_saidas)|replace(".", ",") }}</div>
     </div>
+    <div class="saldo-card" style="border-left:4px solid #1f5c3f;">
+      <div class="nome">Saldo final</div>
+      <div class="valor" style="color:{{ '#c0392b' if saldo_final < 0 else '#1f5c3f' }};">R$ {{ "%.2f"|format(saldo_final)|replace(".", ",") }}</div>
+      <div class="contas-dica">{{ 'até ' ~ data_fim[8:10] ~ '/' ~ data_fim[5:7] ~ '/' ~ data_fim[0:4] if data_fim else 'até hoje' }}</div>
+    </div>
   </div>
+  {% if transf_liquidas %}
+  <div class="saldo-nota">
+    Saldo final = saldo anterior + entradas − saídas + transferências líquidas
+    (R$ {{ "%.2f"|format(transf_liquidas)|replace(".", ",") }}, de/para contas fora da seleção).
+  </div>
+  {% endif %}
 </div>
 
 <div class="card">
