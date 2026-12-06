@@ -48,8 +48,61 @@ CATEGORIAS_SAIDA = [
 # Última categoria usada como fallback para registros antigos ou desconhecidos
 _CATEGORIA_FALLBACK = CATEGORIAS_SAIDA[-1]
 
-with app.app_context():
-    init_db()
+# --- Inicialização do banco tolerante a falha ---------------------------------
+# Antes, init_db() rodava no import: se o banco estivesse fora (ex.: Supabase
+# pausado/restaurando), o gunicorn morria e o Render marcava "Failed service".
+# Agora o app sobe sempre; o init é tentado no boot e, se falhar, re-tentado
+# nas requisições seguintes (no máximo 1 tentativa a cada INIT_RETRY_S).
+import time
+
+INIT_RETRY_S = int(os.environ.get("DB_INIT_RETRY_S", "30"))
+_db_estado = {"pronto": False, "ultima_tentativa": 0.0}
+
+
+def _tentar_init_db() -> bool:
+    """Tenta criar/migrar as tabelas. Retorna True se o banco está pronto."""
+    if _db_estado["pronto"]:
+        return True
+    agora = time.monotonic()
+    if _db_estado["ultima_tentativa"] and agora - _db_estado["ultima_tentativa"] < INIT_RETRY_S:
+        return False
+    _db_estado["ultima_tentativa"] = agora
+    try:
+        init_db()
+    except psycopg2.Error as exc:
+        log.warning("init_db falhou (banco indisponivel): %s", exc.__class__.__name__)
+        return False
+    _db_estado["pronto"] = True
+    log.info("init_db concluido")
+    return True
+
+
+_tentar_init_db()
+
+
+@app.before_request
+def garantir_db():
+    # Rotas que não usam o banco não esperam pelo init.
+    if request.endpoint in {"static", "manifest", "service_worker", "health"}:
+        return
+    _tentar_init_db()
+
+
+@app.errorhandler(psycopg2.OperationalError)
+def banco_indisponivel(exc):
+    """Banco fora do ar: mensagem amigável (503) em vez do 500 genérico."""
+    log.error("banco indisponivel em %s: %s", request.path, exc.__class__.__name__)
+    html = (
+        "<!doctype html><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Tesouraria - indisponível</title>"
+        "<div style='font-family:sans-serif;max-width:480px;margin:15vh auto;padding:16px;text-align:center'>"
+        "<h2>Banco de dados indisponível</h2>"
+        "<p>O sistema está no ar, mas o banco de dados não respondeu. "
+        "Tente novamente em alguns minutos.</p>"
+        "<p><a href='/'>Tentar de novo</a></p></div>"
+    )
+    return html, 503, {"Cache-Control": "no-store"}
 
 
 @app.before_request
