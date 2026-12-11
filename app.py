@@ -21,10 +21,16 @@ import logging
 import psycopg2
 
 from db import get_conn, init_db, check_db
+from keepalive import Keepalive, KeepaliveConfig
 
 app = Flask(__name__)
 log = logging.getLogger("tesouraria")
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-troque-em-producao")
+
+# Ping pela API REST do Supabase para o plano free não pausar o projeto.
+# Disparado pelo /health (UptimeRobot a cada 5 min), no máx. 1x a cada
+# KEEPALIVE_INTERVAL_H. Desativado se as variáveis não estiverem definidas.
+keepalive = Keepalive(KeepaliveConfig.from_env())
 
 TAXA_SEDE = 0.15
 TAXA_FUNDO = 0.03
@@ -134,6 +140,8 @@ def health():
     Não expõe detalhes do erro na resposta (só no log do servidor).
     Aceita GET e HEAD (o Flask responde HEAD automaticamente).
     """
+    # O ping roda em thread própria e nunca muda o status do /health.
+    keepalive.tick()
     try:
         check_db()
         corpo, status = {"status": "ok"}, 200
