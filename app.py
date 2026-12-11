@@ -24,6 +24,12 @@ from db import get_conn, init_db, check_db
 from keepalive import Keepalive, KeepaliveConfig
 
 app = Flask(__name__)
+# Sem isso o Python descarta INFO (nível padrão WARNING) e linhas como
+# "keepalive: ok" e "init_db concluido" nunca chegam ao log do Render.
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
 log = logging.getLogger("tesouraria")
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-troque-em-producao")
 
