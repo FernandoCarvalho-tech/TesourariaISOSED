@@ -21,6 +21,10 @@ import logging
 import psycopg2
 
 from db import get_conn, init_db, check_db
+from fechamento_calc import (
+    CATEGORIA_REPASSES, TAXA_FUNDO, TAXA_REGIONAL, TAXA_SEDE,
+    calcular_repasses, calcular_resumo, dinheiro, repasses_acumulados,
+)
 from keepalive import Keepalive, KeepaliveConfig
 
 app = Flask(__name__)
@@ -38,9 +42,10 @@ app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-troque-em-producao")
 # KEEPALIVE_INTERVAL_H. Desativado se as variáveis não estiverem definidas.
 keepalive = Keepalive(KeepaliveConfig.from_env())
 
-TAXA_SEDE = 0.15
-TAXA_FUNDO = 0.03
-TAXA_REGIONAL = 0.05
+# Taxas (Sede 15%, Fundo 3%, Regional 5%) ficam em fechamento_calc.py.
+# Dízimo do Pastor: por ora NÃO entra no total de saídas do fechamento (só no
+# "Total enviado à Sede Mundial"). Regra a confirmar com o tesoureiro.
+INCLUIR_DIZIMO_PASTOR_NAS_SAIDAS = False
 
 CATEGORIAS_SAIDA = [
     "Aluguel",
@@ -721,7 +726,16 @@ def extrato():
 
 
 def _dados_fechamento(mes):
-    """Retorna dict com todos os dados do fechamento de um mês."""
+    """Retorna dict com todos os dados do fechamento de um mês (regime de competência).
+
+    Total de saídas = despesas lançadas no mês + repasses calculados do mês
+    (Sede 15%, Fundo 3%, Regional 5%, cada um arredondado). Saídas lançadas na
+    categoria "Porcentagens" são o PAGAMENTO desses repasses (caixa): aparecem à
+    parte, para conferência, e não são somadas de novo. O saldo das contas
+    (dashboard/extrato) continua sendo de caixa.
+    """
+    import calendar
+
     conn = get_conn()
     entradas = conn.execute(
         """SELECT e.*, c.nome AS conta_nome, COALESCE(d.nome, e.nome_avulso) AS nome_pessoa
@@ -732,7 +746,7 @@ def _dados_fechamento(mes):
            ORDER BY e.data, e.criado_em""",
         (mes,),
     ).fetchall()
-    saidas = conn.execute(
+    saidas_mes = conn.execute(
         """SELECT s.*, c.nome AS conta_nome
            FROM saidas s
            JOIN contas c ON c.id = s.conta_id
@@ -744,36 +758,58 @@ def _dados_fechamento(mes):
     dp_row = conn.execute(
         "SELECT valor, observacao FROM dizimo_pastor WHERE mes = ?", (mes,)
     ).fetchone()
-    dizimo_pastor = float(dp_row["valor"]) if dp_row else 0.0
+    dizimo_pastor = dinheiro(dp_row["valor"]) if dp_row else dinheiro(0)
     dizimo_pastor_obs = dp_row["observacao"] if dp_row else ""
 
-    # Saldo acumulado: todas as entradas e saídas até o último dia do mês selecionado
+    # Saldo acumulado até o último dia do mês, na mesma regra do mês:
+    # entradas - despesas (sem "Porcentagens") - repasses calculados mês a mês.
     ano, m = int(mes[:4]), int(mes[5:7])
-    import calendar
     ultimo_dia = calendar.monthrange(ano, m)[1]
     data_ate = f"{mes}-{ultimo_dia:02d}"
-    total_entradas_acum = conn.execute(
-        "SELECT COALESCE(SUM(valor),0) AS t FROM entradas WHERE data <= ?", (data_ate,)
+    brutos_por_mes = {
+        r["mes"]: r["total"]
+        for r in conn.execute(
+            """SELECT to_char(data,'YYYY-MM') AS mes, COALESCE(SUM(valor),0) AS total
+               FROM entradas WHERE data <= ? GROUP BY 1""",
+            (data_ate,),
+        ).fetchall()
+    }
+    total_despesas_acum = conn.execute(
+        """SELECT COALESCE(SUM(valor),0) AS t FROM saidas
+           WHERE data <= ? AND COALESCE(categoria,'') <> ?""",
+        (data_ate, CATEGORIA_REPASSES),
     ).fetchone()["t"] or 0
-    total_saidas_acum = conn.execute(
-        "SELECT COALESCE(SUM(valor),0) AS t FROM saidas WHERE data <= ?", (data_ate,)
-    ).fetchone()["t"] or 0
-    saldo_acumulado = float(total_entradas_acum) - float(total_saidas_acum)
-
+    dizimos_por_mes = {}
+    if INCLUIR_DIZIMO_PASTOR_NAS_SAIDAS:
+        dizimos_por_mes = {
+            r["mes"]: r["valor"]
+            for r in conn.execute(
+                "SELECT mes, valor FROM dizimo_pastor WHERE mes <= ?", (mes,)
+            ).fetchall()
+        }
     conn.close()
 
-    total_bruto = sum(float(e["valor"]) for e in entradas)
-    total_saidas = sum(float(s["valor"]) for s in saidas)
-    valor_sede = total_bruto * TAXA_SEDE
-    valor_fundo = total_bruto * TAXA_FUNDO
-    valor_regional = total_bruto * TAXA_REGIONAL
-    valor_total_taxas = valor_sede + valor_fundo + valor_regional
-    total_enviado_sede = valor_sede + valor_fundo + dizimo_pastor
+    total_entradas_acum = sum((dinheiro(v) for v in brutos_por_mes.values()), dinheiro(0))
+    saldo_acumulado = (
+        total_entradas_acum
+        - dinheiro(total_despesas_acum)
+        - repasses_acumulados(brutos_por_mes, dizimos_por_mes, INCLUIR_DIZIMO_PASTOR_NAS_SAIDAS)
+    )
+
+    despesas = [s for s in saidas_mes if (s["categoria"] or "") != CATEGORIA_REPASSES]
+    repasses_pagos = [s for s in saidas_mes if (s["categoria"] or "") == CATEGORIA_REPASSES]
 
     totais_entradas = _totais_por_tipo(entradas)
+    total_bruto = dinheiro(totais_entradas["total_bruto"])
+    total_despesas = sum((dinheiro(s["valor"]) for s in despesas), dinheiro(0))
+    total_repasses_pagos = sum((dinheiro(s["valor"]) for s in repasses_pagos), dinheiro(0))
 
-    totais_categorias = {cat: 0.0 for cat in CATEGORIAS_SAIDA}
-    for s in saidas:
+    repasses = calcular_repasses(total_bruto, dizimo_pastor, INCLUIR_DIZIMO_PASTOR_NAS_SAIDAS)
+    resumo = calcular_resumo(total_bruto, total_despesas, repasses)
+
+    categorias_despesa = [c for c in CATEGORIAS_SAIDA if c != CATEGORIA_REPASSES]
+    totais_categorias = {cat: 0.0 for cat in categorias_despesa}
+    for s in despesas:
         cat = s["categoria"] or _CATEGORIA_FALLBACK
         if cat not in totais_categorias:
             cat = _CATEGORIA_FALLBACK
@@ -782,22 +818,28 @@ def _dados_fechamento(mes):
     return dict(
         mes=mes,
         entradas=entradas,
-        saidas=saidas,
+        saidas=despesas,
+        repasses_pagos=repasses_pagos,
+        total_repasses_pagos=total_repasses_pagos,
         total_bruto=total_bruto,
-        total_saidas=total_saidas,
+        total_despesas=resumo.total_despesas,
+        total_repasses=resumo.total_repasses,
+        total_saidas=resumo.total_saidas,
+        saldo_mes=resumo.saldo_mes,
         totais_entradas=totais_entradas,
         totais_categorias=totais_categorias,
-        categorias_saida=CATEGORIAS_SAIDA,
-        valor_sede=valor_sede,
-        valor_fundo=valor_fundo,
-        valor_regional=valor_regional,
-        valor_total_taxas=valor_total_taxas,
+        categorias_saida=categorias_despesa,
+        valor_sede=repasses.sede,
+        valor_fundo=repasses.fundo,
+        valor_regional=repasses.regional,
+        valor_total_taxas=repasses.total_taxas,
         taxa_sede=TAXA_SEDE,
         taxa_fundo=TAXA_FUNDO,
         taxa_regional=TAXA_REGIONAL,
-        dizimo_pastor=dizimo_pastor,
+        dizimo_pastor=repasses.dizimo_pastor,
         dizimo_pastor_obs=dizimo_pastor_obs,
-        total_enviado_sede=total_enviado_sede,
+        dizimo_pastor_nas_saidas=INCLUIR_DIZIMO_PASTOR_NAS_SAIDAS,
+        total_enviado_sede=repasses.total_enviado_sede,
         saldo_acumulado=saldo_acumulado,
     )
 
@@ -890,11 +932,11 @@ def _pdf_story_mes(dados, styles, azul, verde, laranja, fmt):
     # Despesas por categoria
     els.append(Paragraph("Despesas por Categoria", secao_style))
     cat_data = [["Categoria", "Total"]]
-    for cat in CATEGORIAS_SAIDA:
+    for cat in dados["categorias_saida"]:
         val = dados["totais_categorias"].get(cat, 0.0)
         if val > 0:
             cat_data.append([cat, fmt(val)])
-    cat_data.append(["TOTAL SAÍDAS", fmt(dados["total_saidas"])])
+    cat_data.append(["TOTAL DESPESAS", fmt(dados["total_despesas"])])
     t_cat = Table(cat_data, colWidths=[12.5*cm, 4*cm])
     t_cat.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), azul), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
@@ -911,12 +953,12 @@ def _pdf_story_mes(dados, styles, azul, verde, laranja, fmt):
     els.append(Spacer(1, 0.5*cm))
 
     # Saídas detalhadas
-    els.append(Paragraph("Saídas Detalhadas", secao_style))
+    els.append(Paragraph("Despesas Detalhadas", secao_style))
     s_data = [["Data", "Categoria", "Descrição", "Conta", "Valor"]]
     for s in dados["saidas"]:
         s_data.append([str(s["data"]), s["categoria"] or _CATEGORIA_FALLBACK,
                        s["motivo"], s["conta_nome"], fmt(float(s["valor"]))])
-    s_data.append(["", "", "", "TOTAL", fmt(dados["total_saidas"])])
+    s_data.append(["", "", "", "TOTAL", fmt(dados["total_despesas"])])
     t_s = Table(s_data, colWidths=[2*cm, 4.5*cm, 4.5*cm, 2.8*cm, 2.7*cm])
     t_s.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), azul), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
@@ -959,9 +1001,23 @@ def _pdf_story_mes(dados, styles, azul, verde, laranja, fmt):
     els.append(t_t)
     els.append(Spacer(1, 0.4*cm))
 
-    saldo_mes = dados["total_bruto"] - dados["total_saidas"]
+    if dados["repasses_pagos"]:
+        els.append(Paragraph(
+            f"Repasses pagos lançados no mês (categoria {CATEGORIA_REPASSES}, só conferência, "
+            f"não somados de novo): {fmt(dados['total_repasses_pagos'])}",
+            ParagraphStyle("obs", parent=styles["Normal"], fontSize=8, textColor=colors.grey),
+        ))
+        els.append(Spacer(1, 0.2*cm))
+
+    saldo_mes = dados["saldo_mes"]
+    rotulo_repasses = (
+        "Repasses (taxas 23% + Dízimo do Pastor)" if dados["dizimo_pastor_nas_saidas"]
+        else "Repasses (taxas 23%)"
+    )
     resumo_data = [
         ["Total Bruto Entradas", fmt(dados["total_bruto"])],
+        ["Despesas", fmt(dados["total_despesas"])],
+        [rotulo_repasses, fmt(dados["total_repasses"])],
         ["Total Saídas", fmt(dados["total_saidas"])],
         ["Saldo do Mês", fmt(saldo_mes)],
         ["Saldo Acumulado (até o mês)", fmt(dados["saldo_acumulado"])],
@@ -969,11 +1025,12 @@ def _pdf_story_mes(dados, styles, azul, verde, laranja, fmt):
     t_r = Table(resumo_data, colWidths=[9*cm, 6*cm])
     t_r.setStyle(TableStyle([
         ("FONTSIZE", (0, 0), (-1, -1), 10),
-        ("FONTNAME", (0, 2), (-1, 2), "Helvetica-Bold"),
         ("FONTNAME", (0, 3), (-1, 3), "Helvetica-Bold"),
-        ("BACKGROUND", (0, 2), (-1, 2), verde if saldo_mes >= 0 else colors.HexColor("#fadbd8")),
-        ("TEXTCOLOR", (0, 2), (-1, 2), colors.white if saldo_mes >= 0 else colors.HexColor("#922b21")),
-        ("BACKGROUND", (0, 3), (-1, 3), azul), ("TEXTCOLOR", (0, 3), (-1, 3), colors.white),
+        ("FONTNAME", (0, 4), (-1, 4), "Helvetica-Bold"),
+        ("FONTNAME", (0, 5), (-1, 5), "Helvetica-Bold"),
+        ("BACKGROUND", (0, 4), (-1, 4), verde if saldo_mes >= 0 else colors.HexColor("#fadbd8")),
+        ("TEXTCOLOR", (0, 4), (-1, 4), colors.white if saldo_mes >= 0 else colors.HexColor("#922b21")),
+        ("BACKGROUND", (0, 5), (-1, 5), azul), ("TEXTCOLOR", (0, 5), (-1, 5), colors.white),
         ("ALIGN", (1, 0), (1, -1), "RIGHT"),
         ("LINEABOVE", (0, 0), (-1, 0), 0.5, azul),
         ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),

@@ -116,14 +116,17 @@
       <div class="valor" style="color:#1a4d8f;">R$ {{ "%.2f"|format(total_bruto)|replace(".", ",") }}</div>
     </div>
     <div class="saldo-card" style="background:#fde8d8;">
-      <div class="nome">Total Saídas</div>
-      <div class="valor" style="color:#e8650f;">R$ {{ "%.2f"|format(total_saidas)|replace(".", ",") }}</div>
+      <div class="nome">Despesas</div>
+      <div class="valor" style="color:#e8650f;">R$ {{ "%.2f"|format(total_despesas)|replace(".", ",") }}</div>
     </div>
     <div class="saldo-card" style="background:#fde8d8;">
-      <div class="nome">Total Taxas (23%)</div>
-      <div class="valor" style="color:#c0392b;">R$ {{ "%.2f"|format(valor_total_taxas)|replace(".", ",") }}</div>
+      <div class="nome">Repasses ({{ 'taxas 23% + Dízimo do Pastor' if dizimo_pastor_nas_saidas else 'taxas 23%' }})</div>
+      <div class="valor" style="color:#c0392b;">R$ {{ "%.2f"|format(total_repasses)|replace(".", ",") }}</div>
     </div>
-    {% set saldo_mes = total_bruto - total_saidas %}
+    <div class="saldo-card" style="background:#fde8d8;">
+      <div class="nome">Total Saídas</div>
+      <div class="valor" style="color:#c0392b;">R$ {{ "%.2f"|format(total_saidas)|replace(".", ",") }}</div>
+    </div>
     <div class="saldo-card" style="background:{{ '#d4efdf' if saldo_mes >= 0 else '#fadbd8' }};">
       <div class="nome">Saldo do Mês</div>
       <div class="valor" style="color:{{ '#196f3d' if saldo_mes >= 0 else '#c0392b' }};">R$ {{ "%.2f"|format(saldo_mes)|replace(".", ",") }}</div>
@@ -134,7 +137,9 @@
     </div>
   </div>
   <p style="color:#888; font-size:13px; margin-top:10px;">
-    Os valores de repasse são apenas de referência — registre o pagamento manualmente em "Saída" quando realizado.
+    As taxas do mês já entram no Total Saídas e no saldo deste fechamento. Ao pagar, lance a saída na categoria
+    "Porcentagens" para o saldo das contas bater com o banco; ela não é somada de novo aqui.
+    {% if repasses_pagos %}<br>Repasses pagos lançados neste mês (Porcentagens): R$ {{ "%.2f"|format(total_repasses_pagos)|replace(".", ",") }}.{% endif %}
   </p>
 </div>
 
@@ -173,15 +178,15 @@
       {% endif %}
       {% endfor %}
       <tr style="font-weight:bold; background:#fde8d8;">
-        <td data-label="Categoria">TOTAL SAÍDAS</td>
-        <td data-label="Total" style="text-align:right;">R$ {{ "%.2f"|format(total_saidas)|replace(".", ",") }}</td>
+        <td data-label="Categoria">TOTAL DESPESAS</td>
+        <td data-label="Total" style="text-align:right;">R$ {{ "%.2f"|format(total_despesas)|replace(".", ",") }}</td>
       </tr>
     </tbody>
   </table>
 </div>
 
 <div class="card">
-  <h3>Saídas do mês (detalhado)</h3>
+  <h3>Despesas do mês (detalhado)</h3>
   <table>
     <thead><tr><th>Data</th><th>Categoria</th><th>Descrição</th><th>Conta</th><th>Valor</th></tr></thead>
     <tbody>
