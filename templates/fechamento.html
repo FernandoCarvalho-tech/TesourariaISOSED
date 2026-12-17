@@ -137,9 +137,144 @@
     </div>
   </div>
   <p style="color:#888; font-size:13px; margin-top:10px;">
-    As taxas do mês já entram no Total Saídas e no saldo deste fechamento. Ao pagar, lance a saída na categoria
-    "Porcentagens" para o saldo das contas bater com o banco; ela não é somada de novo aqui.
-    {% if repasses_pagos %}<br>Repasses pagos lançados neste mês (Porcentagens): R$ {{ "%.2f"|format(total_repasses_pagos)|replace(".", ",") }}.{% endif %}
+    As taxas do mês já entram no Total Saídas e no saldo deste fechamento. O pagamento é lançado pelo botão
+    <a href="#efetivar">Efetivar</a> (categoria "Porcentagens") e não é somado de novo aqui.
+    {% if repasses_pagos %}<br>Pagamento das taxas deste mês já lançado: R$ {{ "%.2f"|format(total_repasses_pagos)|replace(".", ",") }}.{% endif %}
+  </p>
+</div>
+
+{% set pode_lancar = session.get('papel') in ('admin', 'tesoureiro') %}
+<div class="card" id="efetivar">
+  <h3>Envio das taxas — {{ rotulo_mes(mes) }}</h3>
+  {% if efetivacao %}
+  <div style="border-left:4px solid #2e8b3a; background:#f0fdf4; padding:12px 14px; border-radius:6px;">
+    <strong style="color:#166534;">✔ Efetivado</strong> — enviado em
+    <strong>{{ efetivacao.data_envio.strftime('%d/%m/%Y') }}</strong> pela conta <strong>{{ efetivacao.conta_nome }}</strong>
+    <span style="color:#64748b;">(registrado por {{ efetivacao.usuario_nome }} em {{ efetivacao.criado_em.strftime('%d/%m/%Y %H:%M') }})</span>
+    <table style="margin-top:8px;">
+      <tbody>
+        <tr><td>Sede Mundial (15%)</td><td style="text-align:right;">R$ {{ "%.2f"|format(efetivacao.valor_sede)|replace(".", ",") }}</td></tr>
+        <tr><td>Fundo (3%)</td><td style="text-align:right;">R$ {{ "%.2f"|format(efetivacao.valor_fundo)|replace(".", ",") }}</td></tr>
+        <tr><td>Sede Regional (5%)</td><td style="text-align:right;">R$ {{ "%.2f"|format(efetivacao.valor_regional)|replace(".", ",") }}</td></tr>
+        <tr style="font-weight:bold;"><td>Total lançado nas saídas</td><td style="text-align:right;">R$ {{ "%.2f"|format(efetivacao_total)|replace(".", ",") }}</td></tr>
+      </tbody>
+    </table>
+    {% if efetivacao_total != valor_total_taxas %}
+    <p style="margin-top:8px; color:#991b1b;">
+      Atenção: as taxas calculadas hoje (R$ {{ "%.2f"|format(valor_total_taxas)|replace(".", ",") }}) diferem do valor efetivado.
+      Houve lançamento no mês depois da efetivação? Se for preciso corrigir, desfaça e efetive de novo.
+    </p>
+    {% endif %}
+    {% if session.get('papel') == 'admin' %}
+    <form method="POST" action="{{ url_for('desfazer_efetivacao') }}" style="margin-top:10px;"
+          onsubmit="return confirm('Desfazer a efetivação de {{ rotulo_mes(mes) }}? As saídas geradas serão apagadas (os comprovantes ficam).');">
+      <input type="hidden" name="mes" value="{{ mes }}">
+      <button type="submit" class="btn danger" style="margin-top:0;">Desfazer efetivação</button>
+    </form>
+    {% endif %}
+  </div>
+  {% elif pode_lancar %}
+  <p style="color:#64748b; font-size:14px; margin-bottom:10px;">
+    No dia em que enviar as taxas de fato, confira os valores e clique em <strong>Efetivar</strong>.
+    As saídas (categoria "Porcentagens") são lançadas com a data real do envio, e ficam ligadas a este fechamento.
+  </p>
+  <form method="POST" action="{{ url_for('efetivar_fechamento') }}" class="row" style="align-items:flex-end; gap:10px; flex-wrap:wrap;"
+        onsubmit="return confirm('Efetivar o envio das taxas de {{ rotulo_mes(mes) }}? Serão lançadas as saídas na conta escolhida.');">
+    <input type="hidden" name="mes" value="{{ mes }}">
+    <div>
+      <label>Data do envio</label>
+      <input type="date" name="data_envio" value="{{ hoje }}" required>
+    </div>
+    <div>
+      <label>Conta de pagamento</label>
+      <select name="conta_id" required>
+        {% for c in contas %}
+        <option value="{{ c.id }}" {% if c.tipo == 'banco' %}selected{% endif %}>{{ c.nome }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label>Sede Mundial (R$)</label>
+      <input type="number" name="valor_sede" step="0.01" min="0" value="{{ '%.2f'|format(valor_sede) }}" style="width:120px;">
+    </div>
+    <div>
+      <label>Fundo (R$)</label>
+      <input type="number" name="valor_fundo" step="0.01" min="0" value="{{ '%.2f'|format(valor_fundo) }}" style="width:120px;">
+    </div>
+    <div>
+      <label>Regional (R$)</label>
+      <input type="number" name="valor_regional" step="0.01" min="0" value="{{ '%.2f'|format(valor_regional) }}" style="width:120px;">
+    </div>
+    <div>
+      <button type="submit" style="background:#2e8b3a;">✔ Efetivar</button>
+    </div>
+  </form>
+  {% if repasses_pagos %}
+  <p style="margin-top:8px; color:#92400e; font-size:13px;">
+    Já existem saídas "Porcentagens" lançadas manualmente neste mês (R$ {{ "%.2f"|format(total_repasses_pagos)|replace(".", ",") }}).
+    Se forem o pagamento destas taxas, exclua-as no Extrato antes de efetivar, para não lançar em dobro.
+  </p>
+  {% endif %}
+  {% else %}
+  <p style="color:#64748b;">Taxas deste mês ainda não efetivadas.</p>
+  {% endif %}
+</div>
+
+<div class="card" id="comprovantes">
+  <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+    <h3 style="margin:0;">Comprovantes — {{ rotulo_mes(mes) }}</h3>
+    {% if comprovantes %}
+    <a href="{{ url_for('baixar_comprovantes_zip', mes=mes) }}" class="btn secondary" style="margin-top:0;">⬇ Baixar todos (ZIP)</a>
+    {% endif %}
+  </div>
+  <table style="margin-top:10px;">
+    <thead><tr><th>Pagamento</th><th>Arquivo</th><th>Tamanho</th><th>Enviado</th><th></th></tr></thead>
+    <tbody>
+      {% for c in comprovantes %}
+      <tr>
+        <td data-label="Pagamento">{{ tipos_comprovante[c.tipo] }}</td>
+        <td data-label="Arquivo">{{ c.nome_arquivo }}</td>
+        <td data-label="Tamanho">{{ c.tamanho|tamanho }}</td>
+        <td data-label="Enviado">{{ c.criado_em.strftime('%d/%m/%Y') }} · {{ c.usuario_nome }}</td>
+        <td style="white-space:nowrap;">
+          <a href="{{ url_for('baixar_comprovante', cid=c.id) }}" class="btn secondary" style="margin-top:0; padding:4px 10px; font-size:13px;">Baixar</a>
+          {% if session.get('papel') == 'admin' %}
+          <form method="POST" action="{{ url_for('excluir_comprovante', cid=c.id) }}" style="display:inline;"
+                onsubmit="return confirm('Excluir o comprovante {{ c.nome_arquivo }}?');">
+            <button type="submit" class="btn danger" style="margin-top:0; padding:4px 10px; font-size:13px;">Excluir</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5">Nenhum comprovante anexado neste mês.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if pode_lancar %}
+  <form method="POST" action="{{ url_for('enviar_comprovantes', mes=mes) }}" enctype="multipart/form-data"
+        class="row" style="align-items:flex-end; gap:10px; flex-wrap:wrap; margin-top:12px;">
+    <input type="hidden" name="mes" value="{{ mes }}">
+    <div>
+      <label>Comprovante de</label>
+      <select name="tipo" required>
+        {% for chave, rotulo in tipos_comprovante.items() %}
+        <option value="{{ chave }}">{{ rotulo }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label>Arquivo(s) — PDF ou foto</label>
+      <input type="file" name="arquivos" accept=".pdf,application/pdf,image/*" multiple required>
+    </div>
+    <div>
+      <button type="submit">📎 Anexar</button>
+    </div>
+  </form>
+  {% endif %}
+  <p style="color:#888; font-size:12px; margin-top:8px;">
+    Fotos são reduzidas automaticamente. Espaço usado por todos os comprovantes:
+    {{ espaco_comprovantes.t|tamanho }} ({{ espaco_comprovantes.n }} arquivo(s)).
   </p>
 </div>
 

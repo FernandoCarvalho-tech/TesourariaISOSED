@@ -1,5 +1,6 @@
 import io
 import os
+import zipfile
 from datetime import date
 from functools import wraps
 
@@ -25,7 +26,13 @@ from fechamento_calc import (
     CATEGORIA_REPASSES, TAXA_FUNDO, TAXA_REGIONAL, TAXA_SEDE,
     calcular_repasses, calcular_resumo, dinheiro, repasses_acumulados,
 )
+from efetivacao import (
+    TIPOS_COMPROVANTE, ComprovanteInvalido, EntradaInvalida, montar_saidas,
+    ler_valor, preparar_comprovante, rotulo_mes, tamanho_legivel,
+    validar_data_envio, validar_mes,
+)
 from keepalive import Keepalive, KeepaliveConfig
+from werkzeug.exceptions import RequestEntityTooLarge
 
 app = Flask(__name__)
 # Sem isso o Python descarta INFO (nível padrão WARNING) e linhas como
@@ -36,6 +43,13 @@ logging.basicConfig(
 )
 log = logging.getLogger("tesouraria")
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-troque-em-producao")
+
+# Comprovantes: limite por arquivo depois de reduzido, e da requisição inteira
+# (várias fotos de celular de uma vez, antes da redução).
+COMPROVANTE_MAX_BYTES = int(float(os.environ.get("COMPROVANTE_MAX_MB", "3")) * 1_048_576)
+app.config["MAX_CONTENT_LENGTH"] = int(float(os.environ.get("UPLOAD_MAX_MB", "25")) * 1_048_576)
+app.jinja_env.filters["tamanho"] = tamanho_legivel
+app.jinja_env.globals["rotulo_mes"] = rotulo_mes
 
 # Ping pela API REST do Supabase para o plano free não pausar o projeto.
 # Disparado pelo /health (UptimeRobot a cada 5 min), no máx. 1x a cada
@@ -464,6 +478,19 @@ def editar_saida(saida_id):
 @requer_papel("admin")
 def excluir_saida(saida_id):
     conn = get_conn()
+    vinculo = conn.execute(
+        """SELECT f.mes FROM saidas s JOIN fechamento_efetivacoes f ON f.id = s.efetivacao_id
+           WHERE s.id = ?""",
+        (saida_id,),
+    ).fetchone()
+    if vinculo:
+        conn.close()
+        flash(
+            f"Esta saída faz parte da efetivação das taxas de {rotulo_mes(vinculo['mes'])}. "
+            "Para corrigir, use \"Desfazer efetivação\" no Fechamento.",
+            "error",
+        )
+        return redirect(url_for("extrato"))
     conn.execute("DELETE FROM saidas WHERE id=?", (saida_id,))
     conn.commit()
     conn.close()
@@ -787,7 +814,6 @@ def _dados_fechamento(mes):
                 "SELECT mes, valor FROM dizimo_pastor WHERE mes <= ?", (mes,)
             ).fetchall()
         }
-    conn.close()
 
     total_entradas_acum = sum((dinheiro(v) for v in brutos_por_mes.values()), dinheiro(0))
     saldo_acumulado = (
@@ -797,7 +823,38 @@ def _dados_fechamento(mes):
     )
 
     despesas = [s for s in saidas_mes if (s["categoria"] or "") != CATEGORIA_REPASSES]
-    repasses_pagos = [s for s in saidas_mes if (s["categoria"] or "") == CATEGORIA_REPASSES]
+    # Pagamento dos repasses deste mês: os efetivados para ele (mesmo com data de
+    # envio no mês seguinte) + lançamentos manuais antigos datados no mês.
+    repasses_pagos = conn.execute(
+        """SELECT s.*, c.nome AS conta_nome
+           FROM saidas s
+           JOIN contas c ON c.id = s.conta_id
+           LEFT JOIN fechamento_efetivacoes f ON f.id = s.efetivacao_id
+           WHERE s.categoria = ?
+             AND (f.mes = ? OR (s.efetivacao_id IS NULL AND to_char(s.data,'YYYY-MM') = ?))
+           ORDER BY s.data, s.criado_em""",
+        (CATEGORIA_REPASSES, mes, mes),
+    ).fetchall()
+    efetivacao = conn.execute(
+        """SELECT f.*, c.nome AS conta_nome, u.nome AS usuario_nome
+           FROM fechamento_efetivacoes f
+           JOIN contas c ON c.id = f.conta_id
+           JOIN usuarios u ON u.id = f.usuario_id
+           WHERE f.mes = ?""",
+        (mes,),
+    ).fetchone()
+    comprovantes = conn.execute(
+        """SELECT cp.id, cp.tipo, cp.nome_arquivo, cp.mime, cp.tamanho, cp.criado_em,
+                  u.nome AS usuario_nome
+           FROM comprovantes cp JOIN usuarios u ON u.id = cp.usuario_id
+           WHERE cp.mes = ? ORDER BY cp.tipo, cp.criado_em""",
+        (mes,),
+    ).fetchall()
+    espaco_comprovantes = conn.execute(
+        "SELECT COALESCE(SUM(tamanho),0) AS t, COUNT(*) AS n FROM comprovantes"
+    ).fetchone()
+    contas_ativas = _contas_ativas(conn)
+    conn.close()
 
     totais_entradas = _totais_por_tipo(entradas)
     total_bruto = dinheiro(totais_entradas["total_bruto"])
@@ -841,6 +898,16 @@ def _dados_fechamento(mes):
         dizimo_pastor_nas_saidas=INCLUIR_DIZIMO_PASTOR_NAS_SAIDAS,
         total_enviado_sede=repasses.total_enviado_sede,
         saldo_acumulado=saldo_acumulado,
+        efetivacao=efetivacao,
+        efetivacao_total=(
+            dinheiro(efetivacao["valor_sede"]) + dinheiro(efetivacao["valor_fundo"])
+            + dinheiro(efetivacao["valor_regional"])
+        ) if efetivacao else None,
+        comprovantes=comprovantes,
+        tipos_comprovante=TIPOS_COMPROVANTE,
+        espaco_comprovantes=espaco_comprovantes,
+        contas=contas_ativas,
+        hoje=date.today().isoformat(),
     )
 
 
@@ -874,6 +941,229 @@ def salvar_dizimo_pastor():
     conn.close()
     flash("Dízimo do Pastor salvo.", "success")
     return redirect(url_for("fechamento", mes=mes))
+
+
+# --- Efetivação do envio das taxas -------------------------------------------------
+
+def _voltar_fechamento(mes):
+    try:
+        return redirect(url_for("fechamento", mes=validar_mes(mes)))
+    except EntradaInvalida:
+        return redirect(url_for("fechamento"))
+
+
+@app.route("/fechamento/efetivar", methods=["POST"])
+@requer_papel("admin", "tesoureiro")
+def efetivar_fechamento():
+    """Lança o pagamento das taxas do mês (Sede, Fundo, Regional) como saídas.
+
+    Data = data real do envio; competência = mês do fechamento. Tudo numa
+    transação: ou lança as três saídas e a efetivação, ou nada. O UNIQUE(mes)
+    impede efetivar duas vezes o mesmo mês (duplo clique, duas abas).
+    """
+    mes_form = request.form.get("mes", "")
+    try:
+        mes = validar_mes(mes_form)
+        data_envio = validar_data_envio(request.form.get("data_envio"), mes)
+        valores = {
+            "sede": ler_valor(request.form.get("valor_sede"), "Sede Mundial"),
+            "fundo": ler_valor(request.form.get("valor_fundo"), "Fundo"),
+            "regional": ler_valor(request.form.get("valor_regional"), "Sede Regional"),
+        }
+        saidas = montar_saidas(mes, valores)
+        conta_id = int(request.form.get("conta_id") or 0)
+    except (EntradaInvalida, ValueError) as exc:
+        flash(str(exc) if isinstance(exc, EntradaInvalida) else "Conta inválida.", "error")
+        return _voltar_fechamento(mes_form)
+
+    conn = get_conn()
+    try:
+        if not conn.execute("SELECT 1 FROM contas WHERE id=? AND ativo", (conta_id,)).fetchone():
+            flash("Selecione uma conta ativa para o pagamento.", "error")
+            return _voltar_fechamento(mes)
+        ef_id = conn.execute(
+            """INSERT INTO fechamento_efetivacoes
+               (mes, data_envio, conta_id, valor_sede, valor_fundo, valor_regional, usuario_id)
+               VALUES (?,?,?,?,?,?,?)""",
+            (mes, data_envio, conta_id, valores["sede"], valores["fundo"],
+             valores["regional"], session["usuario_id"]),
+        ).lastrowid
+        for s in saidas:
+            conn.execute(
+                """INSERT INTO saidas (categoria, motivo, valor, conta_id, data, observacao,
+                                       usuario_id, efetivacao_id)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (CATEGORIA_REPASSES, s.motivo, s.valor, conta_id, data_envio,
+                 f"Efetivação do fechamento {rotulo_mes(mes)}", session["usuario_id"], ef_id),
+            )
+        conn.commit()
+    except psycopg2.errors.UniqueViolation:
+        conn.rollback()
+        flash(f"As taxas de {rotulo_mes(mes)} já foram efetivadas.", "error")
+        return _voltar_fechamento(mes)
+    except psycopg2.Error as exc:
+        conn.rollback()
+        log.error("efetivacao %s falhou: %s", mes, exc.__class__.__name__)
+        flash("Não foi possível efetivar agora; nada foi lançado. Tente de novo.", "error")
+        return _voltar_fechamento(mes)
+    finally:
+        conn.close()
+
+    total = sum((s.valor for s in saidas), dinheiro(0))
+    log.info("efetivacao ok mes=%s saidas=%d usuario=%s", mes, len(saidas), session.get("usuario_id"))
+    flash(
+        f"Taxas de {rotulo_mes(mes)} efetivadas: {len(saidas)} saídas lançadas em "
+        f"{data_envio.strftime('%d/%m/%Y')}, total R$ {total:.2f}".replace(".", ",") + ".",
+        "success",
+    )
+    return _voltar_fechamento(mes)
+
+
+@app.route("/fechamento/efetivar/desfazer", methods=["POST"])
+@requer_papel("admin")
+def desfazer_efetivacao():
+    """Apaga a efetivação do mês e as saídas que ela gerou (comprovantes ficam)."""
+    try:
+        mes = validar_mes(request.form.get("mes", ""))
+    except EntradaInvalida as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("fechamento"))
+    conn = get_conn()
+    try:
+        ef = conn.execute("SELECT id FROM fechamento_efetivacoes WHERE mes=?", (mes,)).fetchone()
+        if not ef:
+            flash(f"Não há efetivação em {rotulo_mes(mes)}.", "error")
+            return _voltar_fechamento(mes)
+        conn.execute("DELETE FROM saidas WHERE efetivacao_id=?", (ef["id"],))
+        conn.execute("DELETE FROM fechamento_efetivacoes WHERE id=?", (ef["id"],))
+        conn.commit()
+    except psycopg2.Error as exc:
+        conn.rollback()
+        log.error("desfazer efetivacao %s falhou: %s", mes, exc.__class__.__name__)
+        flash("Não foi possível desfazer agora; nada foi alterado.", "error")
+        return _voltar_fechamento(mes)
+    finally:
+        conn.close()
+    log.info("efetivacao desfeita mes=%s usuario=%s", mes, session.get("usuario_id"))
+    flash(f"Efetivação de {rotulo_mes(mes)} desfeita; as saídas geradas foram removidas.", "success")
+    return _voltar_fechamento(mes)
+
+
+# --- Comprovantes ---------------------------------------------------------------
+
+@app.errorhandler(RequestEntityTooLarge)
+def upload_grande_demais(exc):
+    flash("Arquivos grandes demais para enviar de uma vez. Envie um por vez.", "error")
+    return _voltar_fechamento(request.args.get("mes", ""))
+
+
+@app.route("/fechamento/comprovantes", methods=["POST"])
+@requer_papel("admin", "tesoureiro")
+def enviar_comprovantes():
+    """Recebe um ou mais arquivos; cada um é validado e gravado sozinho, então
+    um arquivo ruim não impede os outros."""
+    mes_form = request.form.get("mes", "")
+    try:
+        mes = validar_mes(mes_form)
+    except EntradaInvalida as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("fechamento"))
+    tipo = request.form.get("tipo", "")
+    if tipo not in TIPOS_COMPROVANTE:
+        flash("Escolha de qual pagamento é o comprovante.", "error")
+        return _voltar_fechamento(mes)
+    arquivos = [a for a in request.files.getlist("arquivos") if a and a.filename]
+    if not arquivos:
+        flash("Selecione ao menos um arquivo.", "error")
+        return _voltar_fechamento(mes)
+
+    ok, falhas = 0, []
+    conn = get_conn()
+    try:
+        for arq in arquivos:
+            try:
+                pronto = preparar_comprovante(arq.filename, arq.read(), COMPROVANTE_MAX_BYTES)
+                conn.execute(
+                    """INSERT INTO comprovantes (mes, tipo, nome_arquivo, mime, tamanho, conteudo, usuario_id)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (mes, tipo, pronto.nome, pronto.mime, len(pronto.conteudo),
+                     psycopg2.Binary(pronto.conteudo), session["usuario_id"]),
+                )
+                conn.commit()
+                ok += 1
+            except ComprovanteInvalido as exc:
+                falhas.append(f"{arq.filename}: {exc}")
+            except psycopg2.Error as exc:
+                conn.rollback()
+                log.error("comprovante mes=%s falhou: %s", mes, exc.__class__.__name__)
+                falhas.append(f"{arq.filename}: erro ao gravar, tente de novo.")
+    finally:
+        conn.close()
+    if ok:
+        flash(f"{ok} comprovante(s) anexado(s) em {rotulo_mes(mes)}.", "success")
+    for f in falhas:
+        flash(f, "error")
+    return _voltar_fechamento(mes)
+
+
+def _resposta_arquivo(conteudo, mime, nome):
+    resp = make_response(bytes(conteudo))
+    resp.headers["Content-Type"] = mime
+    resp.headers["Content-Disposition"] = f'attachment; filename="{nome}"'
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
+
+
+@app.route("/fechamento/comprovantes/<int:cid>")
+def baixar_comprovante(cid):
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT mes, tipo, nome_arquivo, mime, conteudo FROM comprovantes WHERE id=?", (cid,)
+    ).fetchone()
+    conn.close()
+    if not row:
+        flash("Comprovante não encontrado.", "error")
+        return redirect(url_for("fechamento"))
+    nome = f"{row['mes']}_{row['tipo']}_{row['nome_arquivo']}"
+    return _resposta_arquivo(row["conteudo"], row["mime"], nome)
+
+
+@app.route("/fechamento/comprovantes/zip")
+def baixar_comprovantes_zip():
+    try:
+        mes = validar_mes(request.args.get("mes", ""))
+    except EntradaInvalida as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("fechamento"))
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, tipo, nome_arquivo, conteudo FROM comprovantes WHERE mes=? ORDER BY tipo, id",
+        (mes,),
+    ).fetchall()
+    conn.close()
+    if not rows:
+        flash(f"Nenhum comprovante anexado em {rotulo_mes(mes)}.", "error")
+        return _voltar_fechamento(mes)
+    buf = io.BytesIO()
+    # Comprovantes já são JPEG/PDF comprimidos: ZIP_STORED evita gastar CPU à toa.
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        for r in rows:
+            z.writestr(f"{r['tipo']}_{r['id']}_{r['nome_arquivo']}", bytes(r["conteudo"]))
+    return _resposta_arquivo(buf.getvalue(), "application/zip", f"comprovantes_{mes}.zip")
+
+
+@app.route("/fechamento/comprovantes/<int:cid>/excluir", methods=["POST"])
+@requer_papel("admin")
+def excluir_comprovante(cid):
+    conn = get_conn()
+    row = conn.execute("SELECT mes FROM comprovantes WHERE id=?", (cid,)).fetchone()
+    if row:
+        conn.execute("DELETE FROM comprovantes WHERE id=?", (cid,))
+        conn.commit()
+        flash("Comprovante excluído.", "success")
+    conn.close()
+    return _voltar_fechamento(row["mes"] if row else "")
 
 
 def _pdf_story_mes(dados, styles, azul, verde, laranja, fmt):
@@ -1001,6 +1291,13 @@ def _pdf_story_mes(dados, styles, azul, verde, laranja, fmt):
     els.append(t_t)
     els.append(Spacer(1, 0.4*cm))
 
+    if dados.get("efetivacao"):
+        ef = dados["efetivacao"]
+        els.append(Paragraph(
+            f"Taxas efetivadas (enviadas) em {ef['data_envio'].strftime('%d/%m/%Y')}: "
+            f"{fmt(dados['efetivacao_total'])}",
+            ParagraphStyle("efet", parent=styles["Normal"], fontSize=8, textColor=colors.grey),
+        ))
     if dados["repasses_pagos"]:
         els.append(Paragraph(
             f"Repasses pagos lançados no mês (categoria {CATEGORIA_REPASSES}, só conferência, "

@@ -43,6 +43,9 @@ class _PGConnection:
     def commit(self):
         self._conn.commit()
 
+    def rollback(self):
+        self._conn.rollback()
+
     def close(self):
         self._conn.close()
 
@@ -225,6 +228,43 @@ def init_db():
             criado_em TIMESTAMP NOT NULL DEFAULT NOW()
         )
     """)
+
+    # Efetivação do envio das taxas de um mês (1 por mês). As saídas geradas
+    # apontam para cá; desfazer apaga a efetivação e as saídas juntas.
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS fechamento_efetivacoes (
+            id SERIAL PRIMARY KEY,
+            mes TEXT NOT NULL UNIQUE,
+            data_envio DATE NOT NULL,
+            conta_id INTEGER NOT NULL REFERENCES contas (id),
+            valor_sede NUMERIC(12,2) NOT NULL DEFAULT 0,
+            valor_fundo NUMERIC(12,2) NOT NULL DEFAULT 0,
+            valor_regional NUMERIC(12,2) NOT NULL DEFAULT 0,
+            usuario_id INTEGER NOT NULL REFERENCES usuarios (id),
+            criado_em TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+    """)
+    cur.execute(
+        "ALTER TABLE saidas ADD COLUMN IF NOT EXISTS efetivacao_id INTEGER "
+        "REFERENCES fechamento_efetivacoes (id) ON DELETE SET NULL"
+    )
+
+    # Comprovantes de pagamento (taxas e Dízimo do Pastor). Arquivo no próprio
+    # banco (BYTEA), já reduzido; listagens nunca selecionam a coluna conteudo.
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS comprovantes (
+            id SERIAL PRIMARY KEY,
+            mes TEXT NOT NULL,
+            tipo TEXT NOT NULL CHECK (tipo IN ('sede', 'fundo', 'regional', 'dizimo_pastor', 'outro')),
+            nome_arquivo TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            tamanho INTEGER NOT NULL,
+            conteudo BYTEA NOT NULL,
+            usuario_id INTEGER NOT NULL REFERENCES usuarios (id),
+            criado_em TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS ix_comprovantes_mes ON comprovantes (mes)")
 
     cur.execute("ALTER TABLE membros ADD COLUMN IF NOT EXISTS conjuge_membro_id INTEGER REFERENCES membros(id)")
     cur.execute("ALTER TABLE membros ADD COLUMN IF NOT EXISTS dizimista_casal_id INTEGER REFERENCES dizimistas(id)")
