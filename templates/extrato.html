@@ -80,6 +80,14 @@
       <div class="contas-dica">{{ 'até ' ~ data_fim[8:10] ~ '/' ~ data_fim[5:7] ~ '/' ~ data_fim[0:4] if data_fim else 'até hoje' }}</div>
     </div>
   </div>
+  {% if taxas_a_enviar is not none and taxas_a_enviar|abs >= 0.01 %}
+  <div class="saldo-nota" style="background:#fff7ed; border-left:4px solid #e8650f; padding:10px 12px; border-radius:6px;">
+    Taxas já apuradas e ainda não enviadas {{ 'até ' ~ data_fim[8:10] ~ '/' ~ data_fim[5:7] ~ '/' ~ data_fim[0:4] if data_fim else 'até hoje' }}
+    (Sede, Fundo e Regional): <strong>R$ {{ "%.2f"|format(taxas_a_enviar)|replace(".", ",") }}</strong>.
+    <br>Saldo final − taxas a enviar = <strong>R$ {{ "%.2f"|format(saldo_apos_taxas)|replace(".", ",") }}</strong>,
+    que é o saldo acumulado do Fechamento. O extrato mostra o caixa: as taxas só saem no dia em que são efetivadas.
+  </div>
+  {% endif %}
   {% if transf_liquidas %}
   <div class="saldo-nota">
     Saldo final = saldo anterior + entradas − saídas + transferências líquidas

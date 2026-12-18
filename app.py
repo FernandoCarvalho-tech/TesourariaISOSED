@@ -636,6 +636,34 @@ def _saldo_antes_de(conn, conta_ids, data_limite):
     return float(entradas - saidas + transf_entrada - transf_saida)
 
 
+def _taxas_a_enviar(conn, data_limite):
+    """Taxas apuradas (competência) até data_limite menos o que já foi pago.
+
+    O extrato é caixa: as taxas de um mês só saem no dia do envio (até o 5º dia
+    útil do mês seguinte, pelo botão Efetivar). O fechamento é competência: já
+    desconta as taxas no próprio mês. Esta diferença é o que falta enviar, e
+    saldo do extrato − ela = saldo acumulado do fechamento.
+    Sem data_limite: tudo até hoje (inclui o mês corrente, parcial).
+    """
+    filtro, params = "", []
+    if data_limite:
+        filtro, params = " WHERE data <= ?", [data_limite]
+    brutos_por_mes = {
+        r["mes"]: r["total"]
+        for r in conn.execute(
+            f"SELECT to_char(data,'YYYY-MM') AS mes, COALESCE(SUM(valor),0) AS total "
+            f"FROM entradas{filtro} GROUP BY 1",
+            params,
+        ).fetchall()
+    }
+    pagos = conn.execute(
+        "SELECT COALESCE(SUM(valor),0) AS t FROM saidas WHERE categoria = ?"
+        + (" AND data <= ?" if data_limite else ""),
+        [CATEGORIA_REPASSES] + params,
+    ).fetchone()["t"]
+    return repasses_acumulados(brutos_por_mes) - dinheiro(pagos)
+
+
 @app.route("/extrato")
 def extrato():
     conn = get_conn()
@@ -717,6 +745,8 @@ def extrato():
     total_saidas = sum(float(s["valor"]) for s in saidas)
 
     saldo_anterior = _saldo_antes_de(conn, conta_ids, data_ini)
+    # Taxas a enviar só fazem sentido no caixa inteiro (não são de uma conta).
+    taxas_a_enviar = None if conta_ids else _taxas_a_enviar(conn, data_fim)
     conn.close()
 
     # Transferências líquidas do período para a seleção: só as que cruzam a fronteira
@@ -733,6 +763,10 @@ def extrato():
         saldo_anterior + totais_entradas["total_bruto"] - total_saidas + transf_liquidas, 2
     )
 
+    saldo_apos_taxas = (
+        round(saldo_final - float(taxas_a_enviar), 2) if taxas_a_enviar is not None else None
+    )
+
     nomes_contas = [c["nome"] for c in contas if c["id"] in conta_ids]
     return render_template(
         "extrato.html",
@@ -747,6 +781,8 @@ def extrato():
         saldo_anterior=round(saldo_anterior, 2),
         transf_liquidas=round(transf_liquidas, 2),
         saldo_final=saldo_final,
+        taxas_a_enviar=float(taxas_a_enviar) if taxas_a_enviar is not None else None,
+        saldo_apos_taxas=saldo_apos_taxas,
         data_ini=data_ini,
         data_fim=data_fim,
     )

@@ -98,3 +98,18 @@ def test_tesoureiro_nao_desfaz(cliente):
         s["papel"] = "tesoureiro"
     c.post("/fechamento/efetivar/desfazer", data={"mes": "2026-12"})
     assert len(_saidas(db)) == 3
+
+
+def test_extrato_mostra_taxas_a_enviar_e_bate_com_fechamento(cliente):
+    c, db = cliente
+    # dez/2026: entrada 1000 -> taxas 230; enviadas em 07/01/2027
+    c.post("/fechamento/efetivar", data=dict(mes="2026-12", data_envio="2027-01-07", conta_id="3",
+                                             valor_sede="150", valor_fundo="30", valor_regional="50"))
+    html = c.get("/extrato?data_fim=2026-12-31").get_data(as_text=True)
+    assert "R$ 1000,00" in html  # saldo final de caixa em 31/12
+    assert "R$ 230,00" in html and "R$ 770,00" in html  # a enviar / saldo após taxas
+    fech = c.get("/fechamento?mes=2026-12").get_data(as_text=True)
+    assert "R$ 770,00" in fech  # saldo acumulado do fechamento
+    # depois do envio, nada a enviar
+    html = c.get("/extrato?data_fim=2027-01-31").get_data(as_text=True)
+    assert "ainda não enviadas" not in html
